@@ -1,0 +1,87 @@
+sequenceDiagram
+    autonumber
+    participant Trigger as "Triggering Event<br/>(Inbound, Outbound, Payment)"
+    participant Control as "Control Plane"
+    participant Audit as "Audit Ledger"
+    participant Meter as "Meter Pipeline"
+    participant AI as "AI Agent (Tenant BYO,<br/>any cloud, any framework)"
+    participant Tools as "Tool Catalog<br/>(Tenant configured)"
+    participant Backend as "Backend Systems<br/>(CRM, payment, etc.)"
+    participant SF as "Salesforce<br/>(BYOC via 1440 Messaging Studio)"
+
+    Note over Trigger, SF: Trigger could be: inbound message (UC-1), outbound trigger (UC-2/3/4),<br/>payment proposal (UC-5/6). All flow through the same AI agent contract.
+
+    Trigger->>Control: Triggering event with context
+    Control->>Control: Build invocation payload
+    Note right of Control: Payload includes: conversation history, attribution<br/>metadata (originating_outbound_trigger_id,<br/>originating_correlation_id, originating_event_reference,<br/>originating_campaign_id, originating_variant_id),<br/>authorized customer profile fragment, triggering event details.
+
+    Control->>AI: Invoke endpoint over HTTPS<br/>(Tenant credentials per CC-SE-4)
+    Note right of Control: Default timeout 8 seconds per CC-FM-2.
+
+    alt AI responds within timeout
+        AI-->>Control: Proposed action(s)
+
+        Note right of Control: Proposed action types:<br/>- send message (text or rich)<br/>- call a tool<br/>- escalate<br/>- close
+
+        loop For each proposed action
+            alt Action = send message
+                Control->>Control: Dispose against policy
+                Note right of Control: Policy checks: frequency caps,<br/>content classification, consent state,<br/>regulatory rules, business hours.
+
+                alt Approved
+                    Control->>Audit: Write Policy Decision (approved)
+                    Note right of Control: Translate structured agent output to AMB wire format.<br/>Send via Edge Plane (downstream of this diagram).
+                else Rejected
+                    Control->>Audit: Write Policy Decision (rejected with reason)
+                    Control->>AI: Structured rejection notification
+                    Note right of AI: AI may propose alternative or escalate.
+                end
+
+            else Action = tool call
+                Control->>Tools: Look up tool in Tenant catalog
+                alt Tool found
+                    Control->>Control: Dispose tool invocation
+                    Note right of Control: Tool calls themselves subject to dispose.<br/>A tool that proposes a payment goes through<br/>UC-5 or UC-6 dispose; a tool that writes to<br/>Salesforce is subject to per-Tenant authorization.
+
+                    alt Approved
+                        Control->>Backend: Invoke tool against backend
+                        Backend-->>Control: Structured result
+                        Control->>Audit: Tool invocation event
+                        Control->>AI: Tool result
+                    else Rejected
+                        Control->>AI: Tool rejected (structured reason)
+                    end
+                else Tool not in catalog
+                    Control->>AI: Tool not found error
+                end
+
+            else Action = escalate
+                Control->>SF: Queue conversation for human pickup
+                Note right of Control: Conversation transitions to<br/>Active.AwaitingHumanHandoff.<br/>AI conversation history surfaced<br/>(redacted per CC-AU-4).
+                Control->>Audit: Escalation event
+
+            else Action = close
+                Control->>Control: Transition Conversation to ClosedByBusiness
+                Control->>Audit: Close event
+            end
+        end
+
+        Control->>Meter: Increment AI invocation meter (with token counts if surfaced)
+        Control->>Audit: Write per-turn observability record
+        Note right of Audit: Prompt, response, tool calls, latency, dispose outcomes.
+
+    else AI timeout exceeded
+        Note right of Control: Per CC-FM-2: skip AI step.<br/>Use case decides next action:<br/>typically route to human queue (UC-1 AF-1).
+        Control->>Audit: AI unreachable disposition
+        Control->>SF: Queue conversation for human (or skip per use case config)
+
+    else AI returns malformed response
+        Control->>Audit: Malformed response error
+        Control->>AI: Reject with structured error
+        Note right of Control: Use case skips or retries per configuration.
+
+    else AI authentication fails
+        Note right of Control: Critical log per LG-5.<br/>Tenant alerted (credential rotation needed).
+        Control->>Audit: Auth failure event
+        Control->>SF: Route to human queue or skip
+    end

@@ -1,0 +1,65 @@
+sequenceDiagram
+    autonumber
+    participant Src as "Tenant Source System"
+    participant Control as "Control Plane"
+    participant Edge as "Edge Plane"
+    participant Apple as "Apple AMB Service"
+    actor C as Consumer
+    participant SF as "Salesforce (BYOC via 1440 Messaging Studio)"
+    participant AI as "AI Agent (BYO)"
+    participant Audit as "Audit Ledger"
+
+    Src->>Control: Outbound trigger webhook (event ref, recipient ID, idempotency key)
+    Control->>Control: Authenticate webhook signature
+
+    Note right of Control: Create Outbound Trigger entity in Pending state.<br/>Stamp Tenant ID, Use Case ID, source_system_reference,<br/>idempotency key, ab_variant_id and campaign_id (if applicable),<br/>Correlation ID.
+
+    Control->>Audit: Write Outbound Trigger created event
+
+    Control->>Control: Validate at dispatch time
+
+    alt Validation passes
+        Note right of Control: Recheck consent, frequency caps, content classification,<br/>business hours, regulatory rules. All must pass at dispatch,<br/>not just at segment build.
+
+        Control->>Edge: Mint Invitation
+        Edge->>Apple: Apple Invitation (with Correlation ID)
+        Apple->>C: Invitation
+        Control->>Audit: Outbound Trigger Dispatched
+
+        alt Consumer accepts
+            C->>Apple: Accept Invitation
+            Apple->>Edge: Acceptance
+            Edge->>Control: Forward
+
+            Note right of Control: Create Conversation in Active state.<br/>Stamp Apple opaque user ID and Tenant ID.<br/>Copy attribution from Outbound Trigger:<br/>originating_outbound_trigger_id,<br/>originating_correlation_id,<br/>originating_event_reference,<br/>originating_campaign_id (if any),<br/>originating_variant_id (if any).
+
+            Control->>SF: Mirror Conversation via BYOC channel adapter
+            Control->>AI: Invoke with conversation + trigger context
+            AI-->>Control: Propose opening message
+            Control->>Control: Dispose against policy
+            Control->>Edge: Approved message
+            Edge->>Apple: Outbound
+            Apple->>C: Deliver
+
+            Note over C, AI: Conversation continues per UC-1.<br/>Replies inherit attribution via parent Conversation (CC-AT-2).
+
+        else Consumer declines
+            C->>Apple: Decline
+            Apple->>Edge: Declined
+            Edge->>Control: Forward
+            Control->>Audit: Outbound Trigger Declined
+            Note right of Control: Conversation transitions to ClosedByConsumer.
+
+        else Apple Invitation timeout
+            Apple-->>Control: Invitation expired
+            Control->>Audit: Outbound Trigger Expired
+            Note right of Control: Conversation transitions to ClosedByTimeout.
+        end
+
+    else Validation fails (suppressed)
+        Control->>Audit: Outbound Trigger Suppressed (with reason)
+        Control-->>Src: Suppression notification (consent revoked, frequency cap, content classification, etc.)
+        Note right of Control: No Invitation issued.<br/>Outbound Trigger reaches terminal state Suppressed.
+    end
+
+    Control-->>Src: Trigger lifecycle telemetry (status, terminal state)

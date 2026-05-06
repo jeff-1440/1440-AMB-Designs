@@ -1,0 +1,65 @@
+sequenceDiagram
+    autonumber
+    actor C as Consumer
+    participant Apple as "Apple AMB Service"
+    participant Edge as "Edge Plane"
+    participant Control as "Control Plane"
+    participant Audit as "Audit Ledger"
+    participant AI as "AI Agent (BYO)"
+    participant Stripe as "Stripe (Processor)"
+
+    Note over C, Stripe: Trigger: AI agent or human proposes a Payment Link,<br/>typically as fallback when Apple Pay does not qualify (UC-5)<br/>or as primary when Apple Pay is unavailable.
+
+    AI->>Control: Propose Payment Link (amount, currency, line items)
+    Control->>Control: Create Payment entity in Proposed state, type Payment Link
+    Note right of Control: proposed_at recorded.
+
+    Control->>Control: Dispose proposal
+    Note right of Control: Recheck jurisdiction, amount, consent.
+
+    alt Approved
+        Control->>Stripe: Create hosted checkout session
+        Stripe-->>Control: Signed checkout URL with expiry
+        Note right of Control: Checkout session ID and expiry recorded on Payment.<br/>URL signed; Correlation ID embedded.<br/>Tampering with URL invalidates signature.
+
+        Control->>Edge: Rich link message containing Payment Link
+        Edge->>Apple: Outbound rich link
+        Apple->>C: Payment Link in conversation
+        Note right of Control: Conversation transitions to Active.AwaitingPayment.<br/>Payment: Proposed -> Dispatched.<br/>dispatched_at recorded.
+
+        alt Consumer completes checkout
+            C->>Stripe: Tap link, complete checkout (card entry at processor)
+            Note over C, Stripe: 1440 has zero visibility into checkout.<br/>PCI scope bounded to processor metadata.<br/>1440 never sees PAN data (CC-SE-1).
+
+            Stripe-->>Control: Authorization webhook
+            Note right of Control: Payment transitions to Authorized.<br/>authorized_at recorded.
+
+            Stripe-->>Control: Capture webhook (or same event for combined auth+capture)
+            Note right of Control: Payment transitions to Captured.<br/>captured_at recorded.
+
+            Stripe-->>Control: Settlement webhook (T+1 to T+3 days)
+            Note right of Control: Payment transitions to Settled.<br/>settled_at recorded.<br/>current_state_entered_at updated.
+
+            Control->>Audit: All Payment state transitions
+            Control->>AI: Notify success
+            AI-->>Control: Confirmation message
+            Control->>Edge: Confirmation
+            Edge->>Apple: Confirmation
+            Apple->>C: Confirmation
+            Note right of Control: Conversation returns to Active.
+
+        else Consumer abandons or expires
+            Note over C, Stripe: After Stripe checkout session expiry:
+            Stripe-->>Control: Session expired (or polled by Control if webhook missing)
+            Note right of Control: Payment transitions to Expired.<br/>expired_at recorded.<br/>Originating use case may propose another payment<br/>if frequency caps allow.
+
+        else Stripe webhook never arrives
+            Note right of Control: After configured timeout, Control polls Stripe<br/>for status and updates Payment accordingly.<br/>Persistent webhook failure raises Critical log per LG-5.
+        end
+
+    else Disposed rejected
+        Control->>AI: Payment Link rejected at dispose
+        Note right of AI: AI informs consumer or escalates per Tenant policy.
+    end
+
+    Note over C, Stripe: Refund: Tenant initiates via 1440 API or BYOC adapter.<br/>Stripe refund API invoked. Payment transitions to Refunded.<br/>refunded_at recorded.

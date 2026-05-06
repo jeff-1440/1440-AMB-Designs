@@ -1,0 +1,56 @@
+sequenceDiagram
+    autonumber
+    participant Comm as "1440 Commercial Team"
+    participant Onb as "1440 Onboarding Team"
+    participant CRM as "1440 CRM"
+    participant Apple as "Apple Business Register"
+    participant Sec as "Secrets Management"
+    participant Prod as "Production Deployment"
+    participant SB as "Sandbox Deployment(s)"
+    actor TA as "Tenant Administrator"
+    actor TD as "Tenant Developer"
+
+    Note over Comm, TD: Trigger: Customer signs contract with 1440.
+
+    Comm->>CRM: Create 1440 Customer entity
+    Note right of CRM: Customer Account ID minted.<br/>Customer Name, contracted use cases, billing references stored.
+
+    Comm->>Onb: Handoff to onboarding
+
+    loop For each Tenant under this Customer
+        Onb->>Prod: Create Tenant entity
+        Note right of Prod: Tenant references customer_account_id.<br/>Brand name, intent IDs, frequency caps,<br/>content classification, audit retention,<br/>Persist Messages and Persist Conversations<br/>configuration set per contract.<br/>Status: Pending.
+
+        Onb->>Apple: Submit Apple Business Register registration
+        Note right of Apple: Brand assets, MSP relationship, contact info.
+        Apple-->>Onb: Approval (eventual)
+        Note right of Prod: Tenant status: Approved.
+
+        Onb->>Sec: Mint JWT signing keys
+        Sec-->>Onb: Public key
+        Onb->>Apple: Register public key
+
+        Onb->>Prod: Provision Production deployment
+        Note right of Prod: Database instance + runtime services.<br/>Adapter (Salesforce BYOC via 1440 Messaging Studio)<br/>configured. AI agent endpoint and credentials<br/>(per UC-8). Payment processor (Stripe at MVP).
+
+        Onb->>SB: Provision Sandbox deployment(s)
+        Note right of SB: Up to 5 per Tenant per OD-8.<br/>Each is its own database instance.<br/>Configuration initialized by copy from Production.<br/>Tenant overrides any value after provisioning.
+
+        TD->>Prod: Connectivity test - adapter
+        Prod-->>TD: OK
+        TD->>Prod: Connectivity test - AI agent
+        Prod-->>TD: OK
+        TD->>Prod: Connectivity test - payment processor (test intent then void)
+        Prod-->>TD: OK
+
+        TD->>SB: Sandbox testing - send test messages from Sandbox
+        Note right of SB: Sandbox traffic recorded in Sandbox audit.<br/>Does not affect Production reporting (CC-MT2-9).
+
+        Onb->>TA: Documentation handoff (admin / developer / agent personas)
+        Onb->>TA: Health dashboards available
+
+        Onb->>Prod: Go live (operator action, audited and Critical logged per LG-5)
+        Note right of Prod: Production messaging enabled.<br/>First production message milestone tracked.<br/>Tenant status: Live.
+    end
+
+    Note over Comm, TD: Per Tenant per use case status: Live, Pending, or Disabled.<br/>Phased go live by use case is supported (AF-1).

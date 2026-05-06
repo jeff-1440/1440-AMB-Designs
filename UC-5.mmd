@@ -1,0 +1,70 @@
+sequenceDiagram
+    autonumber
+    actor C as Consumer
+    participant Apple as "Apple AMB Service"
+    participant ApplePay as "Apple Pay Servers"
+    participant Edge as "Edge Plane"
+    participant Control as "Control Plane"
+    participant Audit as "Audit Ledger"
+    participant AI as "AI Agent (BYO)"
+    participant Stripe as "Stripe (Processor)"
+
+    Note over C, Stripe: Precondition: Conversation is in Active state.<br/>Originating party (AI agent or human) proposes a payment.
+
+    AI->>Control: Propose payment (amount, currency, line items)
+    Control->>Control: Create Payment entity in Proposed state
+    Note right of Control: proposed_at recorded.<br/>Tenant ID and Conversation ID stamped.
+
+    Control->>Control: Dispose proposal
+    Note right of Control: Recheck jurisdiction, amount thresholds,<br/>processor availability, KYC if required, consent.
+
+    alt Apple Pay qualifies
+        Control->>ApplePay: Request merchant session (JWT signed)
+        ApplePay-->>Control: Merchant session (5 min lifetime)
+
+        Note right of Control: Merchant session ID and expiry recorded on Payment.<br/>If more than 4 minutes elapse before send, remint.
+
+        Control->>Edge: Apple Pay interactive message
+        Edge->>Apple: Apple Pay request
+        Apple->>C: Render Apple Pay sheet
+        Note right of Control: Conversation transitions to Active.AwaitingPayment.<br/>Payment: Proposed -> Dispatched.<br/>dispatched_at recorded.
+
+        alt Consumer authorizes
+            C->>Apple: Authorize via Touch or Face ID
+            Apple->>Edge: Tokenized payment response
+            Edge->>Control: Forward
+            Note right of Control: Payment transitions to Authorized.<br/>authorized_at recorded.<br/>1440 never sees PAN data (CC-SE-1).
+
+            Control->>Stripe: Charge with Apple Pay token
+            Stripe-->>Control: Charge succeeded
+
+            Note right of Control: For Stripe combined auth+capture (default):<br/>Payment transitions Authorized -> Captured nearly<br/>simultaneously. captured_at recorded.<br/><br/>For deferred capture mode: Payment remains Authorized<br/>until separate capture call (UC-5 AF-4).
+
+            Stripe-->>Control: Settlement webhook (T+1 to T+3 days, async)
+            Note right of Control: Payment transitions to Settled.<br/>settled_at recorded.<br/>current_state_entered_at also updated.
+
+            Control->>Audit: Write all Payment state transitions
+            Control->>AI: Notify success
+            AI-->>Control: Confirmation message
+            Control->>Edge: Confirmation
+            Edge->>Apple: Confirmation
+            Apple->>C: Confirmation message
+            Note right of Control: Conversation returns to Active.
+
+        else Consumer dismisses sheet
+            Note right of Control: After merchant session lifetime elapses with no auth:<br/>Payment transitions to Expired. expired_at recorded.<br/>Conversation returns to Active.
+            Control->>Audit: Payment Expired
+
+        else Processor refuses
+            Stripe-->>Control: Charge failed (decline, fraud, insufficient funds)
+            Note right of Control: Payment transitions to Failed.<br/>failed_at recorded with processor reason code.
+            Control->>AI: Structured failure error
+            Note right of AI: AI may retry, propose Payment Link (UC-6),<br/>or escalate per Tenant policy.
+        end
+
+    else Apple Pay disqualified
+        Control->>AI: Apple Pay rejected at dispose
+        Note right of AI: AI proposes Payment Link instead (UC-6).
+    end
+
+    Note over C, Stripe: Refund and void flows (AF-3):<br/>Refund -> Payment transitions to Refunded (refunded_at).<br/>Void permitted only on Authorized but uncaptured Payments<br/>-> Voided (voided_at). Captured or Settled require refund.

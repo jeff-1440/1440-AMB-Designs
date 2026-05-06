@@ -1,0 +1,60 @@
+sequenceDiagram
+    autonumber
+    participant Mkt as "Tenant Marketing System"
+    participant Control as "Control Plane"
+    participant Edge as "Edge Plane"
+    participant Apple as "Apple AMB Service"
+    actor R as Recipient
+    participant AI as "AI Agent (BYO)"
+    participant SF as "Salesforce"
+    participant Audit as "Audit Ledger"
+
+    Mkt->>Control: Start campaign (segment, template, A/B variants, campaign_id)
+    Control->>Control: Resolve segment at dispatch time
+
+    Note right of Control: Re-resolve segment at dispatch (not at schedule).<br/>For each recipient, create Outbound Trigger stamped with<br/>Tenant ID, campaign_id, ab_variant_id.<br/>Validate consent, frequency, content classification, hours.<br/>Records live in the deployment running the campaign.
+
+    loop For each recipient
+        alt Validation fails
+            Control->>Audit: Outbound Trigger Suppressed (with reason)
+            Control-->>Mkt: Suppression telemetry
+        else Validation passes
+            Control->>Edge: Dispatch Invitation
+            Edge->>Apple: Apple Invitation (Correlation ID)
+            Apple->>R: Invitation
+            Control->>Audit: Outbound Trigger Dispatched
+        end
+    end
+
+    R->>Apple: Accept Invitation
+    Apple->>Edge: Acceptance
+    Edge->>Control: Forward
+
+    Note right of Control: Conversation created in Active state.<br/>Attribution attributes copied from Outbound Trigger:<br/>originating_outbound_trigger_id,<br/>originating_correlation_id,<br/>originating_campaign_id,<br/>originating_variant_id.
+
+    Control->>AI: Invoke with conversation + campaign attribution
+    AI-->>Control: Propose opening message (per variant)
+    Control->>Control: Dispose policy
+    Control->>Edge: Approved message
+    Edge->>Apple: Outbound
+    Apple->>R: Deliver
+
+    R->>Apple: Reply
+    Apple->>Edge: Inbound
+    Edge->>Control: Forward
+
+    Note right of Control: Inbound is part of the Conversation that already<br/>carries the campaign attribution. No per-Message<br/>attribution lookup is needed (CC-AT-2).
+
+    Control->>AI: Invoke with reply + campaign context
+    AI-->>Control: Continue or escalate
+
+    alt Continue conversational
+        Control->>Edge: Approved response
+        Edge->>Apple: Outbound
+        Apple->>R: Deliver
+    else Service intent (escalate)
+        Control->>SF: Queue with campaign attribution preserved on case
+        Control->>Audit: Escalation event
+    end
+
+    Control-->>Mkt: Stream telemetry (sends, accepts, replies, escalations, by variant)

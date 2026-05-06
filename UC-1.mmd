@@ -1,0 +1,40 @@
+sequenceDiagram
+    autonumber
+    actor C as Consumer
+    participant Apple as "Apple AMB Service"
+    participant Edge as "Edge Plane (1440)"
+    participant Control as "Control Plane (1440)"
+    participant Audit as "Audit Ledger"
+    participant Meter as "Meter Pipeline"
+    participant SF as "Salesforce Adapter"
+    participant AI as "AI Agent (BYO)"
+
+    C->>Apple: Tap Message button on Apple entry point
+    Apple->>Edge: Inbound message (JWT signed)
+    Edge->>Edge: Validate JWT, parse payload
+    Edge->>Control: Forward parsed inbound
+
+    Note right of Control: Resolve Apple opaque user ID against existing Conversation<br/>keyed by (Tenant ID, opaque user ID, intent ID).<br/>If none exists, create new Conversation in Active state.<br/>Stamp Tenant ID and Apple opaque user ID.<br/>For UC-1 (consumer initiated), attribution attributes are null.<br/>Each environment is its own database instance; environment<br/>isolation is provided by infrastructure, not data partitioning.
+
+    Control->>Audit: Write inbound message event
+    Control->>Meter: Increment inbound message meter
+    Control->>SF: Mirror Conversation and Message via adapter
+    Control->>AI: Invoke with conversation history, profile, null attribution
+    AI-->>Control: Propose response (text, Quick Reply, etc.)
+    Control->>Control: Dispose against policy
+    Control->>Audit: Write Policy Decision
+
+    alt Approved by policy
+        Control->>Edge: Send approved response
+        Edge->>Apple: typing_start
+        Apple-->>Edge: 200 OK
+        Edge->>Apple: Outbound message
+        Apple->>C: Deliver
+        Control->>Audit: Write outbound message event
+        Control->>Meter: Increment outbound meter
+    else AI agent escalates
+        Control->>SF: Queue Conversation in Active.AwaitingHumanHandoff
+        Control->>Audit: Write escalation event
+        SF->>Control: Human agent picks up
+        Control->>Control: Sub state returns to Active
+    end

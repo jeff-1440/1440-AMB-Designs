@@ -1,0 +1,72 @@
+sequenceDiagram
+    autonumber
+    actor Player
+    participant HR as "Hard Rock Payment System"
+    participant Apple as "Apple AMB Service"
+    participant Edge as "Edge Plane"
+    participant Control as "Control Plane"
+    participant Audit as "Audit Ledger"
+    participant AI as "AI Agent (Hard Rock BYO)"
+    participant Stripe as "Stripe (Processor)"
+
+    HR->>Control: Failed deposit webhook
+    Note right of Control: Payload: deposit_attempt_id, player_id, amount, jurisdiction.<br/>Validate consent, jurisdiction, RG opt out, AML, frequency.<br/>Create Outbound Trigger (Tenant ID,<br/>deposit_attempt_id as idempotency key, Correlation ID).<br/>Records live in the deployment that received the webhook.
+
+    Control->>Audit: Write Outbound Trigger event
+    Control->>Edge: Dispatch Invitation
+    Edge->>Apple: Apple Invitation
+    Apple->>Player: Invitation
+
+    Player->>Apple: Accept
+    Apple->>Edge: Acceptance
+    Edge->>Control: Forward
+
+    Note right of Control: Create Conversation in Active state.<br/>Stamp Apple opaque user ID and Tenant ID.<br/>Copy attribution from Outbound Trigger:<br/>originating_outbound_trigger_id,<br/>originating_correlation_id,<br/>originating_event_reference = deposit_attempt_id.
+
+    Control->>AI: Invoke with conversation + trigger context
+    AI-->>Control: Propose opening text + Apple Pay
+    Control->>Control: Dispose Apple Pay (jurisdiction, amount, KYC)
+
+    alt Apple Pay qualifies
+        Control->>Apple: Mint merchant session (Apple Pay servers)
+        Apple-->>Control: Merchant session (5 min lifetime)
+        Control->>Edge: Apple Pay interactive message
+        Edge->>Apple: Apple Pay request
+        Apple->>Player: Apple Pay sheet
+        Note right of Control: Conversation transitions to Active.AwaitingPayment.<br/>Payment: Proposed -> Dispatched (dispatched_at recorded).
+
+        Player->>Apple: Authorize via Touch or Face ID
+        Apple->>Edge: Tokenized payment
+        Edge->>Control: Forward
+        Note right of Control: Payment transitions to Authorized.<br/>authorized_at recorded.
+
+        Control->>Stripe: Charge with token
+        Stripe-->>Control: Charge succeeded
+        Note right of Control: Payment transitions to Captured.<br/>captured_at recorded.<br/>For Stripe combined auth and capture, authorized_at and<br/>captured_at reflect the same processor event timestamp.
+
+        Stripe-->>Control: Settlement webhook (T+1 to T+3 days, async)
+        Note right of Control: Payment transitions to Settled.<br/>settled_at recorded.<br/>current_state_entered_at also updated.
+
+        Control->>HR: Recovery callback (deposit_attempt_id, payment_id)
+        Note right of HR: Recovery callback fires only after Settled.<br/>Authorized or Captured alone do not trigger callback.
+
+        Control->>Audit: Write all Payment state transitions and timestamps
+        Control->>AI: Notify success
+        AI-->>Control: Confirmation message
+        Control->>Edge: Confirmation
+        Edge->>Apple: Confirmation
+        Apple->>Player: Confirmation
+    else Apple Pay disqualified (UC-6 Payment Link fallback)
+        Control->>AI: Apple Pay rejected (with reason)
+        AI-->>Control: Propose Payment Link
+        Control->>Stripe: Create hosted checkout session
+        Stripe-->>Control: Signed checkout URL
+        Control->>Edge: Payment Link message
+        Edge->>Apple: Rich link
+        Apple->>Player: Payment Link
+        Player->>Stripe: Tap link, complete checkout at Stripe
+        Stripe-->>Control: Authorized webhook (authorized_at)
+        Stripe-->>Control: Captured webhook (captured_at)
+        Stripe-->>Control: Settled webhook (settled_at)
+        Control->>HR: Recovery callback (only after Settled)
+    end
